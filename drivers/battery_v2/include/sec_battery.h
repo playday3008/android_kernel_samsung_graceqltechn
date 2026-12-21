@@ -316,6 +316,7 @@ struct sec_battery_info {
 	int test_mode;
 	bool factory_mode;
 	bool store_mode;
+	bool charge_limited;
 	bool slate_mode;
 
 	/* MTBF test for CMCC */

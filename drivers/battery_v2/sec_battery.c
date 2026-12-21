@@ -14,6 +14,13 @@
 
 bool sleep_mode = false;
 
+#define CHARGE_LIMIT_HYSTERESIS 5
+
+static unsigned int charge_limit = 100;
+module_param(charge_limit, uint, 0644);
+MODULE_PARM_DESC(charge_limit,
+	"Stop charging at this battery level in percent and resume 5 below it. 100 = no limit (default), 0 = never charge");
+
 #ifdef CONFIG_SAMSUNG_BATTERY_DISALLOW_DEEP_SLEEP
 #include <linux/clk.h>
 struct clk * xo_chr = NULL;
@@ -822,6 +829,23 @@ set_charging_current:
 	return 0;
 }
 
+static bool sec_bat_charge_limit_state(int capacity, unsigned int limit, bool limited)
+{
+	if (limit >= 100)
+		return false;
+	if (capacity >= (int)limit)
+		return true;
+	if (capacity + CHARGE_LIMIT_HYSTERESIS <= (int)limit)
+		return false;
+	return limited;
+}
+
+/* The monitor work updates charge_limited, so a limit of 0 has to hold before its first run. */
+static bool sec_bat_is_charge_limited(struct sec_battery_info *battery)
+{
+	return battery->charge_limited || charge_limit == 0;
+}
+
 static int sec_bat_set_charge(
 				struct sec_battery_info *battery,
 				int chg_mode)
@@ -836,6 +860,13 @@ static int sec_bat_set_charge(
 	if ((battery->current_event & SEC_BAT_CURRENT_EVENT_CHARGE_DISABLE) &&
 		(chg_mode == SEC_BAT_CHG_MODE_CHARGING)) {
 		dev_info(battery->dev, "%s: charge disable by HMT\n", __func__);
+		chg_mode = SEC_BAT_CHG_MODE_CHARGING_OFF;
+	}
+
+	if (sec_bat_is_charge_limited(battery) &&
+		(chg_mode == SEC_BAT_CHG_MODE_CHARGING)) {
+		dev_info(battery->dev, "%s: charge disable by charge_limit(%u)\n",
+			__func__, charge_limit);
 		chg_mode = SEC_BAT_CHG_MODE_CHARGING_OFF;
 	}
 
@@ -1376,6 +1407,11 @@ static bool sec_bat_get_cable_type(
 static void sec_bat_set_charging_status(struct sec_battery_info *battery,
 		int status) {
 	union power_supply_propval value;
+
+	if (sec_bat_is_charge_limited(battery) &&
+		(status == POWER_SUPPLY_STATUS_CHARGING || status == POWER_SUPPLY_STATUS_FULL))
+		status = POWER_SUPPLY_STATUS_DISCHARGING;
+
 	switch (status) {
 		case POWER_SUPPLY_STATUS_NOT_CHARGING:
 		case POWER_SUPPLY_STATUS_DISCHARGING:
@@ -3497,6 +3533,31 @@ static void sec_bat_misc_event_work(struct work_struct *work)
 	queue_delayed_work(battery->monitor_wqueue, &battery->monitor_work, 0);
 }
 
+static void sec_bat_check_charge_limit(struct sec_battery_info *battery)
+{
+	bool was_limited = battery->charge_limited;
+
+	battery->charge_limited = sec_bat_charge_limit_state(battery->capacity,
+			charge_limit, was_limited);
+
+	if (battery->cable_type == POWER_SUPPLY_TYPE_BATTERY ||
+		battery->cable_type == POWER_SUPPLY_TYPE_OTG ||
+		battery->cable_type == POWER_SUPPLY_TYPE_POWER_SHARING ||
+		battery->cable_type == POWER_SUPPLY_TYPE_HMT_CONNECTED)
+		return;
+
+	if (battery->charge_limited &&
+		(battery->status == POWER_SUPPLY_STATUS_CHARGING ||
+		battery->status == POWER_SUPPLY_STATUS_FULL)) {
+		sec_bat_set_charging_status(battery, POWER_SUPPLY_STATUS_DISCHARGING);
+		sec_bat_set_charge(battery, SEC_BAT_CHG_MODE_CHARGING_OFF);
+	} else if (was_limited && !battery->charge_limited &&
+		battery->status == POWER_SUPPLY_STATUS_DISCHARGING) {
+		sec_bat_set_charging_status(battery, POWER_SUPPLY_STATUS_CHARGING);
+		sec_bat_set_charge(battery, SEC_BAT_CHG_MODE_CHARGING);
+	}
+}
+
 static void sec_bat_monitor_work(
 				struct work_struct *work)
 {
@@ -3673,6 +3734,7 @@ skip_current_monitor:
 			sec_bat_set_charge(battery, SEC_BAT_CHG_MODE_CHARGING);
 		}
 	}
+	sec_bat_check_charge_limit(battery);
 	power_supply_changed(&battery->psy_bat);
 
 skip_monitor:
