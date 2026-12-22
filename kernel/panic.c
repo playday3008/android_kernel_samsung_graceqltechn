@@ -10,6 +10,7 @@
  */
 #include <linux/debug_locks.h>
 #include <linux/interrupt.h>
+#include <linux/console.h>
 #include <linux/kmsg_dump.h>
 #include <linux/kallsyms.h>
 #include <linux/notifier.h>
@@ -158,6 +159,11 @@ void panic(const char *fmt, ...)
 	 * situation.
 	 */
 	smp_send_stop();
+
+#ifdef CONFIG_SEC_DEBUG
+	emerg_pet_watchdog();
+#endif
+	console_flush_on_panic();
 
 	/*
 	 * Run any panic handlers, including those that might need to

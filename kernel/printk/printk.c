@@ -2629,6 +2629,18 @@ skip:
 EXPORT_SYMBOL(console_unlock);
 
 /**
+ * console_flush_on_panic - print everything still queued for the consoles
+ *
+ * Call this only after the other CPUs have been stopped. One of them may have held the console lock, so failing to take it is ignored.
+ */
+void console_flush_on_panic(void)
+{
+	console_trylock();
+	console_may_schedule = 0;
+	console_unlock();
+}
+
+/**
  * console_conditional_schedule - yield the CPU if required
  *
  * If the console code is currently allowed to sleep, and
