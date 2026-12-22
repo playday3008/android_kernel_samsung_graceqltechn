@@ -1607,6 +1607,14 @@ static int console_trylock_for_printk(void)
 
 int printk_delay_msec __read_mostly;
 
+static int __init printk_delay_setup(char *str)
+{
+	get_option(&str, &printk_delay_msec);
+	printk_delay_msec = clamp(printk_delay_msec, 0, 1000);
+	return 0;
+}
+early_param("printk_delay", printk_delay_setup);
+
 static inline void printk_delay(void)
 {
 	if (unlikely(printk_delay_msec)) {
@@ -2627,6 +2635,18 @@ skip:
 		wake_up_klogd();
 }
 EXPORT_SYMBOL(console_unlock);
+
+/**
+ * console_flush_on_panic - print everything still queued for the consoles
+ *
+ * Call this only after the other CPUs have been stopped. One of them may have held the console lock, so failing to take it is ignored.
+ */
+void console_flush_on_panic(void)
+{
+	console_trylock();
+	console_may_schedule = 0;
+	console_unlock();
+}
 
 /**
  * console_conditional_schedule - yield the CPU if required
