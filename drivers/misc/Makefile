@@ -70,6 +70,7 @@ obj-$(CONFIG_USB_EXT_TYPE_C)	+= type-c-pericom.o
 obj-$(CONFIG_TIMA_LOG)		+= tima_debug_log.o
 
 obj-$(CONFIG_SEC_BSP) += sec_misc.o sec_param.o
+obj-$(CONFIG_SEC_CORDON) += sec_cordon.o
 
 # for DMVerity
 obj-$(CONFIG_DM_VERITY)		+= dmverity_query.o
