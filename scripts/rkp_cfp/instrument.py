@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 #
 # Instrument vmlinux STP, LDP and BLR instructions to protect RA and restrict jumpping
 #
@@ -28,7 +28,7 @@ import common
 import os
 import fnmatch
 import re
-import cPickle
+import pickle
 import sys
 import mmap
 import contextlib
@@ -37,8 +37,7 @@ import pprint
 import multiprocessing
 import math
 import tempfile
-import pipes
-import StringIO
+import shlex
 import textwrap
 import bisect
 import itertools
@@ -107,7 +106,6 @@ def _cross(execname):
 OBJDUMP = _cross("objdump")
 READELF = _cross("readelf")
 NM = _cross("nm")
-GDB = _cross("gdb")
 CROSS_COMPILE_GCC = _cross("gcc")
 
 hex_re = r'(?:[a-f0-9]+)'
@@ -170,6 +168,10 @@ DEFAULT_SKIP_FILE = os.path.join(DEBUG, "skip.txt")
 DEFAULT_THREADS = multiprocessing.cpu_count()
 #DEFAULT_THREADS = 1
 
+# The workers are closures that use the parsed objdump and the mmap of their 
+# parent, so they only work with fork (not the default since Python 3.14).
+fork_ctx = multiprocessing.get_context('fork')
+
 BYTES_PER_INSN = 4
 
 REG_FP = 29
@@ -189,7 +191,7 @@ def skip_func(func, skip, skip_asm):
            func in skip
 
 def parse_last_insn(objdump, i, n):
-    return [objdump.parse_insn(j) if objdump.is_insn(j) else None for j in xrange(i-n, i)]
+    return [objdump.parse_insn(j) if objdump.is_insn(j) else None for j in range(i-n, i)]
 
 def instrument(objdump, func=None, skip=set([]), skip_stp=set([]), skip_asm=set([]), skip_blr=set([]), threads=1):
     """
@@ -236,7 +238,7 @@ def instrument(objdump, func=None, skip=set([]), skip_stp=set([]), skip_asm=set(
     def __instrument(func=None, start_func=None, end_func=None, start_i=None, end_i=None,
             tid=None):
         def parse_insn_range(i, r):
-            return [objdump.parse_insn(j) if objdump.is_insn(j) else None for j in xrange(i, r)]
+            return [objdump.parse_insn(j) if objdump.is_insn(j) else None for j in range(i, r)]
 
         #
         # Instrumentation of function prologues.
@@ -472,7 +474,7 @@ class Objdump(object):
         os.close(fd)
 
         subprocess.check_call("{OBJDUMP} -d {vmlinux} > {tmp}".format(
-            OBJDUMP=OBJDUMP, vmlinux=pipes.quote(self.vmlinux), tmp=pipes.quote(tmp)), shell=True)
+            OBJDUMP=OBJDUMP, vmlinux=shlex.quote(self.vmlinux), tmp=shlex.quote(tmp)), shell=True)
 
         # NOTE: DON'T MOVE THIS.
         # We are adding to the objdump output symbols from the data section.
@@ -507,7 +509,7 @@ class Objdump(object):
                 stop_address = '0x' + _hex(_int(sym[NE_ADDR]) + sym[NE_SIZE]*BYTES_PER_INSN)
                 subprocess.check_call(("{OBJDUMP} -D {vmlinux} "
                     "--start-address={start_address} --stop-address={stop_address} >> {tmp}").format(
-                    OBJDUMP=OBJDUMP, vmlinux=pipes.quote(self.vmlinux), tmp=pipes.quote(tmp), 
+                    OBJDUMP=OBJDUMP, vmlinux=shlex.quote(self.vmlinux), tmp=shlex.quote(tmp), 
                     start_address=start_address, stop_address=stop_address), shell=True)
 
         """
@@ -728,7 +730,7 @@ class Objdump(object):
         if len(i_set) != 1 and i is None:
             raise RuntimeError("{func} occurs multiple times in vmlinux, specify which line from objdump you want ({i_set})".format(**locals()))
         elif i is None:
-            i = iter(i_set).next()
+            i = next(iter(i_set))
         else:
             assert i in i_set
         return i
@@ -939,7 +941,7 @@ class Objdump(object):
          ...
         """
         def byte_to_hex(byteStr):
-            return ''.join(["%02X " % ord(x) for x in byteStr]).strip()
+            return ''.join(["%02X " % x for x in byteStr]).strip()
         parsed_insns = []
         for i, insn in self.each_insn(func=func_name):
             objdump_line = self.line(i)
@@ -960,7 +962,7 @@ class Objdump(object):
         [ ("func_1", 0), ("func_2", 1), ... ]
         """
         def __funcs():
-            for func, i_set in self.func_idx.iteritems():
+            for func, i_set in self.func_idx.items():
                 for i in i_set:
                     yield func, i
         funcs = list(__funcs())
@@ -978,7 +980,7 @@ class Objdump(object):
         def idx(i):
             return self._funcs[i][1]
         while lo <= hi:
-            mi = (hi + lo)/2
+            mi = (hi + lo)//2
             if i < idx(mi):
                 hi = mi-1
             elif i > idx(mi):
@@ -1113,7 +1115,7 @@ class Objdump(object):
                 return self.line(i) if raw_line else self.parse_insn(i)
             return to_yield
 
-        for i in xrange(i, min(end, len(self.lines) - 1) + 1):
+        for i in range(i, min(end, len(self.lines) - 1) + 1):
 
             to_yield = None
 
@@ -1150,7 +1152,7 @@ class Objdump(object):
         i = 0
         funcs = self.funcs()
         chunk = int(math.ceil(len(funcs)/float(threads)))
-        for n in xrange(threads):
+        for n in range(threads):
             start_func_idx = i
             end_func_idx = min(i+chunk-1, len(funcs)-1)
             start_i = funcs[start_func_idx][1]
@@ -1165,7 +1167,7 @@ class Objdump(object):
             if threads == 1:
                 each_insn(**kwargs)
                 return
-            proc = multiprocessing.Process(target=each_insn, kwargs=kwargs)
+            proc = fork_ctx.Process(target=each_insn, kwargs=kwargs)
 
             # pr(kwargs)
             # log("{start_i} {end_i} [start_i, end_i]".format(**locals()))
@@ -1181,7 +1183,7 @@ def each_procline(proc):
     Iterate over the stdout lines of subprocess.Popen(...).
     """
     while True:
-        line = proc.stdout.readline()
+        line = proc.stdout.readline().decode()
         if line != '':
             yield line.rstrip()
         else:
@@ -1314,11 +1316,13 @@ def test_instrument(objdump):
 
 class GDBError(Exception):
     pass
-def list_symbol_locations(hex_func_pairs, obj, gdb=GDB):
+def list_symbol_locations(hex_func_pairs, obj, gdb=None):
     """
     Use GDB to figure out where a symbol is in the source.
     symbols can be hex addresses or symbol names.
     """
+    if gdb is None:
+        gdb = _cross("gdb")
     fd, tmp = tempfile.mkstemp()
     os.close(fd)
     gdbcmds = open(tmp)
@@ -1352,7 +1356,7 @@ def list_symbol_locations(hex_func_pairs, obj, gdb=GDB):
         return re.search(r'Reading symbols from .*\(no debugging symbols found\)', line)
 
     proc = subprocess.Popen([gdb, obj, '-x', tmp], 
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
     def _tuple(m):
         symbol = strip_hex_prefix(m.group('symbol'))
         return symbol, m.group('filepath'), int(m.group('lineno'))
@@ -1367,7 +1371,7 @@ def list_symbol_locations(hex_func_pairs, obj, gdb=GDB):
             list_sym, list_path, list_lineno = tup
             path = None
             if (list_path is None or list_path.endswith('.h')) and len(possible_files) == 1:
-                path = iter(possible_files).next()
+                path = next(iter(possible_files))
             else:
                 path = list_path
             yield list_sym, path, list_lineno
@@ -1431,7 +1435,7 @@ def parse_nm(vmlinux, symbols=None):
         m = re.search(NM_RE, line)
         if m:
             if last_symbol is not None and ( symbols is None or last_name in symbols ):
-                last_symbol[NE_SIZE] = ( _int(m.group('addr')) - _int(last_symbol[NE_ADDR]) ) / BYTES_PER_INSN \
+                last_symbol[NE_SIZE] = ( _int(m.group('addr')) - _int(last_symbol[NE_ADDR]) ) // BYTES_PER_INSN \
                             if \
                                 re.match(hex_re, last_symbol[NE_ADDR]) and \
                                 re.match(hex_re, m.group('addr')) \
@@ -1568,14 +1572,14 @@ def parse_sections(vmlinux):
     section_idx = 0
     while True:
         try:
-            line = it.next()
+            line = next(it)
         except StopIteration:
             break
 
         m = re.search(r'^Sections:', line)
         if m:
             # first section
-            it.next()
+            next(it)
             continue
 
         m = re.search((
@@ -1601,7 +1605,7 @@ def parse_sections(vmlinux):
                 [int, ['number']],
                 [parse_power, ['align']]]))
 
-            line = it.next()
+            line = next(it)
             # CONTENTS, ALLOC, LOAD, READONLY, CODE
             m = re.search((
             r'\s+(?P<type>.*)'
@@ -1632,7 +1636,7 @@ BYTES_PER_INSN = 4
 def insn_addr():
     try:
         return _int(env['insertion_addr']) + (env['line_number'] - 1)*BYTES_PER_INSN
-    except Exception, e:
+    except Exception as e:
         raise e
 
 def _int(hex_string):
@@ -1845,7 +1849,7 @@ def load_and_cache_objdump(vmlinux, debug=False, use_stale_pickle=False, pickle_
     #pickle_file = pickle_name(vmlinux)
     #if should_use_pickle(pickle_file, vmlinux):
         #with open(pickle_file, 'rb') as f:
-            #objdump = cPickle.load(f)
+            #objdump = pickle.load(f)
             #objdump.open()
         #needs_update = False
     #else:
@@ -1856,7 +1860,7 @@ def load_and_cache_objdump(vmlinux, debug=False, use_stale_pickle=False, pickle_
     ## Update the pickle file.
     #if needs_update and should_save_pickle():
         #with open(pickle_file, 'wb') as f:
-            #cPickle.dump(objdump, f)
+            #pickle.dump(objdump, f)
 
     return objdump
 
@@ -1894,9 +1898,9 @@ def to_twos_compl(x, nbits):
 
 def byte_string(xs):
     if type(xs) == list:
-        return ''.join(xs)
-    elif type(xs) in [int, long]:
-        return ''.join([chr((xs >> 8*i) & 0xff) for i in xrange(3, -1, 0-1)])
+        return bytes(xs)
+    elif type(xs) in [int]:
+        return bytes([(xs >> 8*i) & 0xff for i in range(3, -1, 0-1)])
     return xs
 def hexint(b):
     return int(binascii.hexlify(byte_string(b)), 16)
@@ -1941,7 +1945,7 @@ def shuffle_insns(objdump, mov_j, i):
     # ...                            ->   insns[0]
     # insns[n]                       ->   ... 
     # add x29, sp, #<offset>         ->   insns[n]
-    for j in xrange(mov_j, i+1, -1):
+    for j in range(mov_j, i+1, -1):
         objdump.write(j, objdump.read(j-1))
 
 def _p(path):
@@ -1986,7 +1990,7 @@ if common.run_from_ipython():
     o = load_and_cache_objdump(sample_vmlinux_file, debug=True,
                     kernel_src=sample_kernel_src, config_file=sample_config_file)
 
-    print "in function common.run_from_ipython()"
+    print("in function common.run_from_ipython()")
     common.LOG = common.Log('cfp_log.txt')
     log("first line, for test")
 

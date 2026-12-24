@@ -1,7 +1,6 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 # Code for validating instrumention (i.e. for detecting bugs in instrument.py).
 import re
-import multiprocessing
 import textwrap
 import subprocess
 import mmap
@@ -53,8 +52,8 @@ def validate_instrumentation(objdump_uninstr, skip, skip_stp, skip_asm, skip_sav
           add	x29, sp, #<offset>
     """
 
-    lock = multiprocessing.Lock()
-    success = multiprocessing.Value('i', True)
+    lock = instrument.fork_ctx.Lock()
+    success = instrument.fork_ctx.Value('i', True)
 
     def insn_text(line):
         """
@@ -420,7 +419,7 @@ def validate_instrumentation(objdump_uninstr, skip, skip_stp, skip_asm, skip_sav
         if threads == 1:
             validate()
             continue
-        proc = multiprocessing.Process(target=validate, args=())
+        proc = instrument.fork_ctx.Process(target=validate, args=())
         proc.start()
         procs.append(proc)
     for proc in procs:
@@ -446,8 +445,8 @@ if common.run_from_ipython():
             first_4bits = int(addr[0], 16)
             first_byte_of_key = (0xf ^ first_4bits) << 4 | (0xf ^ first_4bits)
             key = 0
-            for i in xrange(0, 8):
+            for i in range(0, 8):
                 key |= first_byte_of_key << i*8
             return {'decaddr':'0x' + instrument._hex(instrument._int(addr) ^ key),
                     'key':'0x' + instrument._hex(key)}
-        return map(__d, addrs)
+        return list(map(__d, addrs))
