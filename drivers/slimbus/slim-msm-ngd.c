@@ -289,23 +289,20 @@ static int ngd_check_hw_status(struct msm_slim_ctrl *dev)
 {
 	void __iomem *ngd = dev->base + NGD_BASE(dev->ctrl.nr, dev->ver);
 	u32 laddr = readl_relaxed(ngd + NGD_STATUS);
-	int ret;
+	int ret = 0;
 
 	/* Lost logical addr due to noise */
 	if (!(laddr & NGD_LADDR)) {
-		dev->state = MSM_CTRL_ASLEEP;
-		mutex_unlock(&dev->tx_lock);
-		ret = ngd_slim_runtime_resume(dev->dev);
+		SLIM_WARN(dev, "NGD lost LADDR: status:0x%x\n", laddr);
+		ret = ngd_slim_power_up(dev, false);
 
 		if (ret) {
-			SLIM_ERR(dev, "slim resume ret:%d, state:%d",
+			SLIM_WARN(dev, "slim resume ret:%d, state:%d\n",
 					ret, dev->state);
-			msm_slim_put_ctrl(dev);
-			return -EREMOTEIO;
+			ret = -EREMOTEIO;
 		}
-		mutex_lock(&dev->tx_lock);
 	}
-	return 0;
+	return ret;
 }
 
 static int ngd_xfer_msg(struct slim_controller *ctrl, struct slim_msg_txn *txn)
@@ -427,8 +424,11 @@ static int ngd_xfer_msg(struct slim_controller *ctrl, struct slim_msg_txn *txn)
 			return -EREMOTEIO;
 		}
 		ret = ngd_check_hw_status(dev);
-		if (ret)
+		if (ret) {
+			mutex_unlock(&dev->tx_lock);
+			msm_slim_put_ctrl(dev);
 			return ret;
+		}
 	}
 
 	if (txn->mt == SLIM_MSG_MT_CORE &&
@@ -762,8 +762,11 @@ static int ngd_bulk_wr(struct slim_controller *ctrl, u8 la, u8 mt, u8 mc,
 	}
 
 	ret = ngd_check_hw_status(dev);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&dev->tx_lock);
+		msm_slim_put_ctrl(dev);
 		return ret;
+	}
 
 	if (dev->use_tx_msgqs != MSM_MSGQ_ENABLED) {
 		SLIM_WARN(dev, "bulk wr not supported");
@@ -1091,7 +1094,7 @@ static void ngd_slim_setup(struct msm_slim_ctrl *dev)
 		if (dev->use_rx_msgqs == MSM_MSGQ_DISABLED)
 			goto setup_tx_msg_path;
 		if (cfg & NGD_CFG_RX_MSGQ_EN) {
-			SLIM_WARN(dev, "RX msgq status HW:0x%x, SW:%d:", cfg,
+			SLIM_WARN(dev, "SLIM NGD CFG HW:0x%x, SW:%d:", cfg,
 				  dev->use_rx_msgqs);
 			goto setup_tx_msg_path;
 		}
@@ -1217,16 +1220,24 @@ static int ngd_slim_power_up(struct msm_slim_ctrl *dev, bool mdm_restart)
 		}
 	}
 
+hw_init_retry:
 	/* No need to vote if contorller is not in low power mode */
 	if (!mdm_restart &&
 		(cur_state == MSM_CTRL_DOWN || cur_state == MSM_CTRL_ASLEEP)) {
 		ret = msm_slim_qmi_power_request(dev, true);
 		if (ret) {
-			SLIM_ERR(dev, "SLIM QMI power request failed:%d\n",
-					ret);
+			SLIM_WARN(dev, "SLIM power req failed:%d, retry:%d\n",
+					ret, retries);
+			msm_slim_qmi_power_request(dev, false);
+			if (retries < INIT_MX_RETRIES) {
+				retries++;
+				goto hw_init_retry;
+			}
 			return ret;
 		}
 	}
+	retries = 0;
+
 	if (!dev->ver) {
 		dev->ver = readl_relaxed(dev->base);
 		/* Version info in 16 MSbits */
@@ -1265,7 +1276,7 @@ static int ngd_slim_power_up(struct msm_slim_ctrl *dev, bool mdm_restart)
 		dev->state = MSM_CTRL_DOWN;
 	}
 
-init_retry:
+capability_retry:
 	/*
 	 * ADSP power collapse case (OR SSR), where HW was reset
 	 * BAM programming will happen when capability message is received
@@ -1286,10 +1297,15 @@ init_retry:
 
 	timeout = wait_for_completion_timeout(&dev->reconf, HZ);
 	if (!timeout) {
-		SLIM_WARN(dev, "capability exchange timed-out\n");
+		u32 cfg = readl_relaxed(dev->base +
+					 NGD_BASE(dev->ctrl.nr, dev->ver));
+		laddr = readl_relaxed(ngd + NGD_STATUS);
+		SLIM_WARN(dev,
+			  "slim capability time-out:%d, stat:0x%x,cfg:0x%x\n",
+				retries, laddr, cfg);
 		if (retries < INIT_MX_RETRIES) {
 			retries++;
-			goto init_retry;
+			goto capability_retry;
 		}
 		return -ETIMEDOUT;
 	}
@@ -1382,12 +1398,11 @@ capability_retry:
 
 			SLIM_INFO(dev,
 				"SLIM SAT: capability exchange successful\n");
-			if (prev_state >= MSM_CTRL_ASLEEP)
-				complete(&dev->reconf);
-			else
+			if (prev_state < MSM_CTRL_ASLEEP)
 				SLIM_WARN(dev,
-					"SLIM: unexpected capability, state:%d\n",
+					"capability due to noise, state:%d\n",
 						prev_state);
+			complete(&dev->reconf);
 			/* ADSP SSR, send device_up notifications */
 			if (prev_state == MSM_CTRL_DOWN)
 				complete(&dev->qmi.slave_notify);
