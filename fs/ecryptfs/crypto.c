@@ -51,6 +51,26 @@
 #define DECRYPT		0
 #define ENCRYPT		1
 
+#ifdef CONFIG_CRYPTO_FIPS
+/**
+ * crypto_cc_rng_get_bytes
+ * @data: Buffer to get random bytes
+ * @len: the lengh of random bytes
+ */
+static int crypto_cc_rng_get_bytes(u8 *data, unsigned int len)
+{
+    struct crypto_rng *drng = NULL;
+    int err;
+ 
+    drng = crypto_alloc_rng("stdrng", 0, 0);
+    err = crypto_rng_get_bytes(drng, data, len);
+    if (err != len)
+        ecryptfs_printk(KERN_ERR, "Error getting random bytes in CC mode (err=%d, len=%d)\n", err, len);
+    crypto_free_rng(drng);
+    return err;
+}
+#endif
+
 /**
  * ecryptfs_to_hex
  * @dst: Buffer to take hex character representation of contents of
@@ -967,7 +987,11 @@ out:
 
 static void ecryptfs_generate_new_key(struct ecryptfs_crypt_stat *crypt_stat)
 {
+#ifdef CONFIG_CRYPTO_FIPS
+	crypto_cc_rng_get_bytes(crypt_stat->key, crypt_stat->key_size);
+#else
 	get_random_bytes(crypt_stat->key, crypt_stat->key_size);
+#endif
 	crypt_stat->flags |= ECRYPTFS_KEY_VALID;
 	ecryptfs_compute_root_iv(crypt_stat);
 	if (unlikely(ecryptfs_verbosity > 0)) {
@@ -992,7 +1016,11 @@ static int ecryptfs_generate_new_salt(struct ecryptfs_crypt_stat *crypt_stat)
 		return -EINVAL;
 	}
 
+#ifdef CONFIG_CRYPTO_FIPS
+	crypto_cc_rng_get_bytes(crypt_stat->key + crypt_stat->key_size, salt_size);
+#else
 	get_random_bytes(crypt_stat->key + crypt_stat->key_size, salt_size);
+#endif
 	if (unlikely(ecryptfs_verbosity > 0)) {
 		ecryptfs_printk(KERN_DEBUG, "Generated new session salt:\n");
 		ecryptfs_dump_hex(crypt_stat->key + crypt_stat->key_size,
@@ -1233,8 +1261,11 @@ static int ecryptfs_process_flags(struct ecryptfs_crypt_stat *crypt_stat,
 static void write_ecryptfs_marker(char *page_virt, size_t *written)
 {
 	u32 m_1, m_2;
-
+#ifdef CONFIG_CRYPTO_FIPS
+	crypto_cc_rng_get_bytes((unsigned char*)&m_1, (MAGIC_ECRYPTFS_MARKER_SIZE_BYTES / 2));
+#else
 	get_random_bytes(&m_1, (MAGIC_ECRYPTFS_MARKER_SIZE_BYTES / 2));
+#endif
 	m_2 = (m_1 ^ MAGIC_ECRYPTFS_MARKER);
 	put_unaligned_be32(m_1, page_virt);
 	page_virt += (MAGIC_ECRYPTFS_MARKER_SIZE_BYTES / 2);
@@ -2011,7 +2042,11 @@ ecryptfs_process_key_cipher(struct crypto_blkcipher **key_tfm,
 
 		*key_size = alg->max_keysize;
 	}
+#ifdef CONFIG_CRYPTO_FIPS
+	crypto_cc_rng_get_bytes(dummy_key, *key_size);
+#else
 	get_random_bytes(dummy_key, *key_size);
+#endif
 	rc = crypto_blkcipher_setkey(*key_tfm, dummy_key, *key_size);
 	if (rc) {
 		printk(KERN_ERR "Error attempting to set key of size [%zd] for "
