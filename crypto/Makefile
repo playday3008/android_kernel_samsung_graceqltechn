@@ -4,6 +4,8 @@
 
 #Keep this on the top
 obj-$(CONFIG_CRYPTO_FIPS) += first_file.o
+# The hash table has to stay in front of the start marker
+CFLAGS_first_file.o += -fno-toplevel-reorder
 obj-$(CONFIG_CRYPTO_FIPS) += fips_integrity.o
 
 obj-$(CONFIG_CRYPTO) += crypto.o
