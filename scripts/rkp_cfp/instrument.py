@@ -165,7 +165,7 @@ DEFAULT_SKIP_SAVE_LR_TO_STACK = os.path.join(RESOURCE, "skip_save_lr_to_stack.tx
 DEFAULT_SKIP_STP_FILE = os.path.join(RESOURCE, "skip_stp.txt")
 DEFAULT_SKIP_FILE = os.path.join(DEBUG, "skip.txt")
 
-DEFAULT_THREADS = multiprocessing.cpu_count()
+DEFAULT_THREADS = int(os.environ.get('RKP_CFP_THREADS', multiprocessing.cpu_count()))
 #DEFAULT_THREADS = 1
 
 # The workers are closures that use the parsed objdump and the mmap of their 
@@ -1177,6 +1177,8 @@ class Objdump(object):
             procs.append(proc)
         for proc in procs:
             proc.join()
+        if any(proc.exitcode != 0 for proc in procs):
+            raise RuntimeError("an instrumentation process failed, vmlinux is incomplete")
 
 def each_procline(proc):
     """

@@ -238,7 +238,7 @@ fi
 
 if [ -n "${CONFIG_RKP_CFP}" ]; then
 	echo '  RKP_CFP : instrumenting vmlinux... '
-	"${srctree}/scripts/rkp_cfp/instrument.py" --vmlinux "${objtree}/vmlinux" --inplace
+	PYTHONDONTWRITEBYTECODE=1 "${srctree}/scripts/rkp_cfp/instrument.py" --vmlinux "${objtree}/vmlinux" --inplace
 fi
 
 if [ -n "${CONFIG_RELOCATABLE_KERNEL}" ]; then
