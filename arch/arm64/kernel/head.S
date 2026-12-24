@@ -118,8 +118,17 @@ efi_head:
 	b	stext				// branch to kernel start, magic
 	.long	0				// reserved
 #endif
+#ifdef CONFIG_RELOCATABLE_KERNEL
+	/*
+	 * Samsung's images have 0 in both, since its linker left relocations
+	 * here. lk2nd recognizes a relocatable Samsung kernel by that.
+	 */
+	.quad	0				// Image load offset
+	.quad	0				// Effective size of kernel image
+#else
 	.quad	_kernel_offset_le		// Image load offset from start of RAM, little-endian
 	.quad	_kernel_size_le			// Effective size of kernel image, little-endian
+#endif
 	.quad	_kernel_flags_le		// Informative flags, little-endian
 	.quad	0				// reserved
 	.quad	0				// reserved
