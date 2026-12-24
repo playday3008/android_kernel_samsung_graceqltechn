@@ -252,12 +252,15 @@ spinlock_t ro_rkp_pages_lock = __SPIN_LOCK_UNLOCKED();
 char ro_pages_stat[RO_PAGES] = {0};
 unsigned ro_alloc_last = 0;
 int rkp_ro_mapped = 0;
-
+int ro_buf_done = 0;
 void* rkp_ro_alloc()
 {
 	unsigned long flags;
 	int i, j;
 	void * alloc_addr = NULL;
+	if (!ro_buf_done)
+		return alloc_addr;
+
 	spin_lock_irqsave(&ro_rkp_pages_lock,flags);
         for (i = 0, j = ro_alloc_last; i < (RO_PAGES) ; i++) {
 		j =  (j+i) %(RO_PAGES);
@@ -433,6 +436,9 @@ static inline bool use_1G_block(unsigned long addr, unsigned long next,
 	if (((addr | next | phys) & ~PUD_MASK) != 0)
 		return false;
 
+	if ((IS_ENABLED(CONFIG_TIMA_RKP)) && 
+		((addr <= (u64)_stext) && ((u64)_stext <= next)))
+			return false;
 	return true;
 }
 
@@ -677,9 +683,6 @@ static void __init map_mem(void)
 	struct memblock_region *reg;
 	phys_addr_t limit;
 
-#ifdef CONFIG_TIMA_RKP
-        phys_addr_t mid = 0xc0000000;
-#endif
 	/*
 	 * Temporarily limit the memblock range. We need to do this as
 	 * create_mapping requires puds, pmds and ptes to be allocated from
@@ -725,9 +728,9 @@ static void __init map_mem(void)
 		 * Memset should be done only once, obviously, hence the condition.
 		 */
 		if (((u64)start < TIMA_ROBUF_START) && ((u64)end > TIMA_ROBUF_START)) {
-			__map_memblock(start, mid);
+			__map_memblock(start, end);
 			memset(RKP_RBUF_VA, 0, TIMA_ROBUF_SIZE);
-			__map_memblock(mid, end);
+			ro_buf_done = 1;
 		} else {
 			__map_memblock(start, end);
 		}

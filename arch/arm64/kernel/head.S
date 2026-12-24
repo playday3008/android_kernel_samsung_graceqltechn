@@ -559,7 +559,7 @@ __mmap_switched:
 
 #ifdef CONFIG_TIMA_RKP
 	ldr	x6, =rkp_map_bitmap
-	add	x7, x6, 0x20000
+	add	x7, x6, 0x30000
 3:	cmp	x6, x7
 	b.hs	4f
 	str	xzr, [x6], #8			// Clear BSS

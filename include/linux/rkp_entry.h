@@ -77,6 +77,8 @@ extern void *rkp_ro_alloc(void);
 extern void rkp_ro_free(void *free_addr);
 extern unsigned int is_rkp_ro_page(u64 addr);
 
+extern unsigned long max_pfn;
+
 struct rkp_init {
         u32 magic;
         u64 vmalloc_start;
@@ -121,12 +123,12 @@ typedef struct kdp_init
 /*** TODO: We need to export this so it is hard coded 
      at one place*/
 
-#define	RKP_PHYS_OFFSET_MAX		(0x180000ULL << PAGE_SHIFT)
+#define	RKP_PHYS_OFFSET_MAX		(({ max_pfn; }) << PAGE_SHIFT)
 #define RKP_PHYS_ADDR_MASK		((1ULL << 40)-1)
 
-#define	RKP_PGT_BITMAP_LEN	0x20000
-#define	TIMA_ROBUF_START	0x9C608000
-#define	TIMA_ROBUF_SIZE		0x9f8000 /* 10MB - RKP_SEC_LOG_SIZE - RKP_DASHBOARD_SIZE)*/
+#define	RKP_PGT_BITMAP_LEN	0x30000
+#define	TIMA_ROBUF_START	0x9C808000
+#define	TIMA_ROBUF_SIZE		0x7f8000 /* 8MB - RKP_SEC_LOG_SIZE - RKP_DASHBOARD_SIZE)*/
 
 #define RKP_RBUF_VA      (phys_to_virt(TIMA_ROBUF_START))
 #define RO_PAGES  (TIMA_ROBUF_SIZE >> PAGE_SHIFT) // (TIMA_ROBUF_SIZE/PAGE_SIZE)
