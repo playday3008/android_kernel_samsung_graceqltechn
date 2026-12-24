@@ -1898,6 +1898,11 @@ static int __qseecom_check_app_exists(struct qseecom_check_app_ireq req)
 	}
 }
 
+static bool block_tima_pkm;
+module_param(block_tima_pkm, bool, 0444);
+MODULE_PARM_DESC(block_tima_pkm,
+	"Do not load tima_pkm, which reports every kernel not built by Samsung (default: off)");
+
 static int qseecom_load_app(struct qseecom_dev_handle *data, void __user *argp)
 {
 	struct qseecom_registered_app_list *entry = NULL;
@@ -1921,6 +1926,12 @@ static int qseecom_load_app(struct qseecom_dev_handle *data, void __user *argp)
 				sizeof(struct qseecom_load_img_req))) {
 		pr_err("copy_from_user failed\n");
 		return -EFAULT;
+	}
+
+	load_img_req.img_name[MAX_APP_NAME_SIZE-1] = '\0';
+	if (block_tima_pkm && !strcmp(load_img_req.img_name, "tima_pkm")) {
+		pr_info_once("not loading tima_pkm\n");
+		return -EPERM;
 	}
 
 	/* Check and load cmnlib */
@@ -1962,7 +1973,6 @@ static int qseecom_load_app(struct qseecom_dev_handle *data, void __user *argp)
 		goto enable_clk_err;
 
 	req.qsee_cmd_id = QSEOS_APP_LOOKUP_COMMAND;
-	load_img_req.img_name[MAX_APP_NAME_SIZE-1] = '\0';
 	strlcpy(req.app_name, load_img_req.img_name, MAX_APP_NAME_SIZE);
 
 	ret = __qseecom_check_app_exists(req);
