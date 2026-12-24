@@ -22,11 +22,16 @@
 #include "mdss-dsi-pll.h"
 #include "mdss-dsi-pll-8996.h"
 
-#define DSI_PLL_POLL_MAX_READS                  15
-#define DSI_PLL_POLL_TIMEOUT_US                 10000
+#define DSI_PLL_POLL_MAX_READS          15
+#define DSI_PLL_POLL_TIMEOUT_US         10000
 #define MSM8996_DSI_PLL_REVISION_2		2
 
+#define DSI_PHY_SPARE_VAL	            0x6a
+#define DSI_PLL_DEFAULT_POSTDIV         1
+
 #define CEIL(x, y)		(((x) + ((y)-1)) / (y))
+static void pll_db_commit_8996(struct mdss_pll_resources *pll,
+					struct dsi_pll_db *pdb);
 
 int set_mdss_byte_mux_sel_8996(struct mux_clk *clk, int sel)
 {
@@ -53,6 +58,14 @@ int post_n1_div_set_div(struct div_clk *clk, int div)
 	struct mdss_pll_resources *pll = clk->priv;
 	struct dsi_pll_db *pdb;
 	struct dsi_pll_output *pout;
+	int rc;
+	u32 n1div = 0;
+
+	rc = mdss_pll_resource_enable(pll, true);
+	if (rc) {
+		pr_err("Failed to enable mdss dsi pll resources\n");
+		return rc;
+	}	
 
 	pdb = (struct dsi_pll_db *)pll->priv;
 	pout = &pdb->out;
@@ -67,13 +80,19 @@ int post_n1_div_set_div(struct div_clk *clk, int div)
 	 */
 
 	/* this is for vco/bit clock */
-	pout->pll_postdiv = 1;	/* fixed, divided by 1 */
+	pout->pll_postdiv = DSI_PLL_DEFAULT_POSTDIV;
 	pout->pll_n1div  = div;
 
+	n1div = MDSS_PLL_REG_R(pll->pll_base, DSIPHY_CMN_CLK_CFG0);
+	n1div &= ~0xf;
+	n1div |= (div & 0xf);
+	MDSS_PLL_REG_W(pll->pll_base, DSIPHY_CMN_CLK_CFG0, n1div);
+	/* ensure n1 divider is programed */
+	wmb();	
 	pr_debug("ndx=%d div=%d postdiv=%x n1div=%x\n",
 			pll->index, div, pout->pll_postdiv, pout->pll_n1div);
 
-	/* registers commited at pll_db_commit_8996() */
+	mdss_pll_resource_enable(pll, false);
 
 	return 0;
 }
@@ -216,6 +235,7 @@ static void dsi_pll_start_8996(void __iomem *pll_base)
 
 	MDSS_PLL_REG_W(pll_base, DSIPHY_PLL_VREF_CFG1, 0x10);
 	MDSS_PLL_REG_W(pll_base, DSIPHY_CMN_PLL_CNTRL, 1);
+	wmb();	/* make sure register committed */
 }
 
 static void dsi_pll_stop_8996(void __iomem *pll_base)
@@ -223,6 +243,7 @@ static void dsi_pll_stop_8996(void __iomem *pll_base)
 	pr_debug("stop PLL at base=%p\n", pll_base);
 
 	MDSS_PLL_REG_W(pll_base, DSIPHY_CMN_PLL_CNTRL, 0);
+	wmb();	/* make sure register committed */
 }
 
 static void dsi_pll_other_debug_info(void __iomem *pll_base)
@@ -245,14 +266,44 @@ static void dsi_pll_dump_debugbus(void __iomem *pll_base)
 		MDSS_PLL_REG_R(pll_base, DSIPHY_PLL_DEBUG_BUS0));
 }
 
+static inline bool pll_use_precal(struct mdss_pll_resources *pll)
+{
+	bool ret = true;
+	u32 spare = MDSS_PLL_REG_R(pll->pll_base,
+		DSIPHY_CMN_GLBL_DIGTOP_SPARE2);
+
+	if (!pll->cache_pll_trim_codes[0] || /* kvco code */
+	    !pll->cache_pll_trim_codes[1] || /* vco tune */
+	    !pll->cache_pll_trim_codes_rate ||
+	    (pll->cache_pll_trim_codes_rate != pll->vco_current_rate) ||
+	    (spare != DSI_PHY_SPARE_VAL)) /* phy reset */
+		ret = false;
+
+	pr_debug("ndx:%d kvco:%d vco_tune:%d spare:0x%x rate:%llu old:%llu ret:%d\n",
+		pll->index, pll->cache_pll_trim_codes[0],
+		pll->cache_pll_trim_codes[1], spare,
+		pll->cache_pll_trim_codes_rate,
+		pll->vco_current_rate, ret);
+
+	return ret;
+}
+
 int dsi_pll_enable_seq_8996(struct mdss_pll_resources *pll)
 {
 	int rc = 0;
+	struct dsi_pll_db *pdb;
+	struct mdss_pll_resources *slave;	
 
 	if (!pll) {
 		pr_err("Invalid PLL resources\n");
 		return -EINVAL;
 	}
+
+	pdb = (struct dsi_pll_db *)pll->priv;
+	if (!pdb) {
+		pr_err("No priv found\n");
+		return -EINVAL;
+	}	
 
 	dsi_pll_start_8996(pll->pll_base);
 
@@ -262,21 +313,50 @@ int dsi_pll_enable_seq_8996(struct mdss_pll_resources *pll)
 	 */
 
 	if (!pll_is_pll_locked_8996(pll)) {
-		pr_err("DSI PLL ndx=%d lock failed\n", pll->index);
-		rc = -EINVAL;
+		pr_err("DSI PLL ndx=%d lock failed, retry full sequence!\n",
+			pll->index);
+		slave = pll->slave;
 
-		/* dump debugBus registers */
-		dsi_pll_other_debug_info(pll->pll_base);
-		dsi_pll_dump_debugbus(pll->pll_base);
-		if (pll->slave) {
-			dsi_pll_other_debug_info(pll->slave->pll_base);
-			dsi_pll_dump_debugbus(pll->slave->pll_base);
+		/* commit slave if split display is enabled */
+		if (slave)
+			pll_db_commit_8996(slave, pdb);
+
+		/* commit master itself */
+		pll_db_commit_8996(pll, pdb);
+
+		dsi_pll_start_8996(pll->pll_base);
+		if (!pll_is_pll_locked_8996(pll)) {
+			pr_err("DSI PLL ndx=%d lock failed!!!\n",
+				pll->index);
+			rc = -EINVAL;
+			/* dump debugBus registers */
+			dsi_pll_other_debug_info(pll->pll_base);
+			dsi_pll_dump_debugbus(pll->pll_base);
+			if (pll->slave) {
+				dsi_pll_other_debug_info(pll->slave->pll_base);
+				dsi_pll_dump_debugbus(pll->slave->pll_base);
+			}
+			goto init_lock_err;
 		}
-
-		goto init_lock_err;
 	}
 
-	pr_debug("DSI PLL ndx=%d Lock success\n", pll->index);
+	if (!pll_use_precal(pll)) {
+		/* cache vco settings */
+		pll->cache_pll_trim_codes[0] = MDSS_PLL_REG_R(pll->pll_base,
+			DSIPHY_PLL_CORE_KVCO_CODE_STATUS);
+		pll->cache_pll_trim_codes[1] = MDSS_PLL_REG_R(pll->pll_base,
+			DSIPHY_PLL_CORE_VCO_TUNE_STATUS);
+		pll->cache_pll_trim_codes_rate = pll->vco_current_rate;
+
+		/* write spare */
+		MDSS_PLL_REG_W(pll->pll_base, DSIPHY_CMN_GLBL_DIGTOP_SPARE2,
+			DSI_PHY_SPARE_VAL);
+	}
+
+	pr_debug("DSI PLL ndx:%d Locked! kvco=0x%x vco_tune=0x%x rate=%llu\n",
+		pll->index, pll->cache_pll_trim_codes[0],
+		pll->cache_pll_trim_codes[1],
+		pll->cache_pll_trim_codes_rate);
 
 init_lock_err:
 	return rc;
@@ -562,6 +642,57 @@ static void pll_db_commit_ssc(struct mdss_pll_resources *pll,
 	wmb();	/* make sure register committed */
 }
 
+static int pll_precal_commit_8996(struct mdss_pll_resources *pll,
+					struct dsi_pll_db *pdb)
+{
+	void __iomem *pll_base = pll->pll_base;
+	struct dsi_pll_output *pout = &pdb->out;
+	char data;
+
+	/*
+	 * if pre-calibrated values cannot be used, return
+	 * error, so we use full sequence.
+	 */
+	if (!pll_use_precal(pll)) {
+		pr_debug("cannot use precal sequence ndx:%d\n", pll->index);
+		return -EINVAL;
+	}
+
+	data = pout->cmn_ldo_cntrl;
+	MDSS_PLL_REG_W(pll_base, DSIPHY_CMN_LDO_CNTRL, data);
+
+	/* stop pll */
+	data = 0;
+	MDSS_PLL_REG_W(pll_base, DSIPHY_CMN_PLL_CNTRL, data);
+
+	data = 0x7f;
+	MDSS_PLL_REG_W(pll_base, DSIPHY_CMN_CTRL_0, data);
+
+	data = 0x20;
+	MDSS_PLL_REG_W(pll_base, DSIPHY_CMN_CTRL_1, data);
+
+	data = 0x38;
+	MDSS_PLL_REG_W(pll_base, DSIPHY_PLL_RESETSM_CNTRL, data);
+
+	data = BIT(7);
+	data |= pll->cache_pll_trim_codes[1]; /* vco tune */
+	MDSS_PLL_REG_W(pll_base, DSIPHY_PLL_PLL_VCO_TUNE, data);
+
+	data = BIT(5);
+	data |= pll->cache_pll_trim_codes[0]; /* kvco code */
+	MDSS_PLL_REG_W(pll_base, DSIPHY_PLL_KVCO_CODE, data);
+
+	data = 0xff; /* data, clk, pll normal operation */
+	MDSS_PLL_REG_W(pll_base, DSIPHY_CMN_CTRL_0, data);
+
+	data = 0x0;
+	MDSS_PLL_REG_W(pll_base, DSIPHY_CMN_CTRL_1, data);
+	wmb();	/* make sure register committed */
+
+	return 0;
+}
+
+
 static void pll_db_commit_common(struct mdss_pll_resources *pll,
 					struct dsi_pll_db *pdb)
 {
@@ -656,13 +787,17 @@ static void pll_db_commit_8996(struct mdss_pll_resources *pll,
 	MDSS_PLL_REG_W(pll_base, DSIPHY_CMN_CTRL_1, 0);
 	wmb();	/* make sure register committed */
 
+	MDSS_PLL_REG_W(pll_base, DSIPHY_PLL_PLL_VCO_TUNE, 0);
+	MDSS_PLL_REG_W(pll_base, DSIPHY_PLL_KVCO_CODE, 0);
+	wmb(); /* make sure register committed */	
+
 	data = pdb->in.dsiclk_sel; /* set dsiclk_sel = 1  */
 	MDSS_PLL_REG_W(pll_base, DSIPHY_CMN_CLK_CFG1, data);
 
 	data = 0xff; /* data, clk, pll normal operation */
 	MDSS_PLL_REG_W(pll_base, DSIPHY_CMN_CTRL_0, data);
 
-	/* confgiure the frequency dependent pll registers */
+	/* configure the frequency dependent pll registers */
 	data = pout->dec_start;
 	MDSS_PLL_REG_W(pll_base, DSIPHY_PLL_DEC_START, data);
 
@@ -703,13 +838,6 @@ static void pll_db_commit_8996(struct mdss_pll_resources *pll,
 	data &= 0x03;
 	MDSS_PLL_REG_W(pll_base, DSIPHY_PLL_KVCO_COUNT2, data);
 
-	/*
-	 * tx_band = pll_postdiv
-	 * 0: divided by 1 <== for now
-	 * 1: divided by 2
-	 * 2: divided by 4
-	 * 3: divided by 8
-	 */
 	data = (((pout->pll_postdiv - 1) << 4) | pdb->in.pll_lpf_res1);
 	MDSS_PLL_REG_W(pll_base, DSIPHY_PLL_PLL_LPF2_POSTDIV, data);
 
@@ -727,6 +855,7 @@ static void pll_db_commit_8996(struct mdss_pll_resources *pll,
 	data = 	MDSS_PLL_REG_R(pll->pll_base, DSIPHY_PLL_ATB_SEL2);
 	MDSS_PLL_REG_W(pll_base, DSIPHY_PLL_ATB_SEL2, data | 0xf0);
 
+	pr_debug("pll:%d\n", pll->index);
 	wmb();	/* make sure register committed */
 }
 
@@ -829,6 +958,14 @@ int pll_vco_set_rate_8996(struct clk *c, unsigned long rate)
 	pll->vco_ref_clk_rate = vco->ref_clk_rate;
 
 	mdss_dsi_pll_8996_input_init(pll, pdb);
+	/* 
+	* tx_band = pll_postdiv 
+	* 0: divided by 1 <== for now 
+	* 1: divided by 2 
+	* 2: divided by 4 
+	* 3: divided by 8 
+	*/ 
+	pdb->out.pll_postdiv = DSI_PLL_DEFAULT_POSTDIV; 	
 
 	pll_8996_dec_frac_calc(pll, pdb);
 
@@ -838,13 +975,18 @@ int pll_vco_set_rate_8996(struct clk *c, unsigned long rate)
 	pll_8996_calc_vco_count(pdb, pll->vco_current_rate,
 					pll->vco_ref_clk_rate);
 
-	/* commit slave if split display is enabled */
-	slave = pll->slave;
-	if (slave)
-		pll_db_commit_8996(slave, pdb);
+	/* precal sequence, only for the master */
+	if (pll_precal_commit_8996(pll, pdb)) {
+		pr_debug("retry full sequence\n");
+		slave = pll->slave;
 
-	/* commit master itself */
-	pll_db_commit_8996(pll, pdb);
+		/* commit slave if split display is enabled */
+		if (slave)
+			pll_db_commit_8996(slave, pdb);
+
+		/* commit master itself */
+		pll_db_commit_8996(pll, pdb);
+	}
 
 	mdss_pll_resource_enable(pll, false);
 

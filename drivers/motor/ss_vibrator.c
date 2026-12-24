@@ -611,38 +611,46 @@ static void regulator_power_onoff(int onoff)
 	
 		if (f_multi_freq)
 			ret = regulator_set_voltage(reg_ldo, 3350000, 3350000);
-		else
+		else {
+#if defined(CONFIG_SEC_VEYRONLTE_PROJECT)
+			ret = regulator_set_voltage(reg_ldo, 3075000, 3075000);
+#else
 			ret = regulator_set_voltage(reg_ldo, 2800000, 2800000);
+#endif
+		}
 	}
 
 	if (onoff) {
-		ret = regulator_set_optimum_mode(reg_ldo, 10000);
-		if (ret < 0) {
-			printk(KERN_ERR"regulator_set_optimum_mode pm8994_l23 failed, rc=%d\n",
-				ret);
-			return;
+		if (regulator_is_enabled(reg_ldo)) {
+			printk(KERN_DEBUG"[VIB]: power_on already.\n");
+		} else {
+			ret = regulator_set_optimum_mode(reg_ldo, 10000);
+			if (ret < 0) {
+				printk(KERN_ERR"regulator_set_optimum_mode pm8994_l23 failed, rc=%d\n", ret);
+				return;
+			}
+			ret = regulator_enable(reg_ldo);
+			if (ret) {
+				printk(KERN_ERR"enable ldo failed, rc=%d\n", ret);
+				return;
+			}
+			printk(KERN_DEBUG"[VIB]: power_on now.\n");
 		}
-		ret = regulator_enable(reg_ldo);
-		if (ret) {
-			printk(KERN_ERR"enable ldo failed, rc=%d\n", ret);
-			return;
-		}
-		printk(KERN_DEBUG"haptic power_on is finished.\n");
 	} else {
 		if (regulator_is_enabled(reg_ldo)) {
 			ret = regulator_set_optimum_mode(reg_ldo, 0);
 			if (ret < 0) {
-				printk(KERN_ERR"regulator_set_optimum_mode pm8994_l23 failed, rc=%d\n",
-					ret);
+				printk(KERN_ERR"regulator_set_optimum_mode pm8994_l23 failed, rc=%d\n", ret);
 			}
 			ret = regulator_disable(reg_ldo);
 			if (ret) {
-				printk(KERN_ERR"disable ldo failed, rc=%d\n",
-									ret);
+				printk(KERN_ERR"disable ldo failed, rc=%d\n", ret);
 				return;
 			}
+			printk(KERN_DEBUG"[VIB]: power_off now.\n");
+		} else {
+			printk(KERN_DEBUG"[VIB]: power_off already.\n");
 		}
-		printk(KERN_DEBUG"haptic power_off is finished.\n");
 	}
 }
 #else
