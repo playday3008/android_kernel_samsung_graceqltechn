@@ -716,6 +716,9 @@ ifdef CONFIG_RKP_CFP_JOPP
 # Don't use jump tables for switch statements, since this generates indirect jump (br) 
 # instructions, which are very dangerous for kernel control flow integrity.
 KBUILD_CFLAGS	+= -fno-jump-tables
+# scripts/rkp_cfp/instrument.py puts a marker in the second of two nops before
+# every function. Samsung's GCC 4.9 always writes them, GCC 8 and later on request.
+KBUILD_CFLAGS	+= $(call cc-option,-fpatchable-function-entry=2$(comma)2)
 endif 
 
 ifdef CONFIG_RKP_CFP_ROPP

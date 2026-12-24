@@ -62,6 +62,7 @@ SECTIONS
 		*(.discard)
 		*(.discard.*)
 		*(.eh_frame)
+		*(__patchable_function_entries)
 	}
 
 	. = PAGE_OFFSET + TEXT_OFFSET;
