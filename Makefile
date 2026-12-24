@@ -620,6 +620,13 @@ KBUILD_CFLAGS	+= $(call cc-option,-fno-delete-null-pointer-checks,)
 KBUILD_CFLAGS	+= $(call cc-option,-fno-asynchronous-unwind-tables,)
 KBUILD_CFLAGS	+= $(call cc-option,-fno-unwind-tables,)
 
+# Vendor drivers write to device memory through plain pointers, and a misaligned
+# access there always faults. smp2p_init_header() sets two 32 bit fields at the
+# offsets 12 and 16, which store merging turns into one 64 bit write. Turning
+# loops into memset() and memcpy() can do the same, although no case is known.
+KBUILD_CFLAGS	+= $(call cc-option,-fno-store-merging,)
+KBUILD_CFLAGS	+= $(call cc-option,-fno-tree-loop-distribute-patterns,)
+
 ifdef CONFIG_CC_OPTIMIZE_FOR_SIZE
 KBUILD_CFLAGS	+= -Os $(call cc-disable-warning,maybe-uninitialized,)
 else
