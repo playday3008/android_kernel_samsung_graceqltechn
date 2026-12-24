@@ -67,9 +67,7 @@ obj-$(CONFIG_UID_CPUTIME) += uid_cputime.o
 obj-y				+= qcom/
 obj-$(CONFIG_TI_DRV2667) += ti_drv2667.o
 obj-$(CONFIG_USB_EXT_TYPE_C)	+= type-c-pericom.o
-ifeq ($(TIMA_ENABLED),1)
 obj-$(CONFIG_TIMA_LOG)		+= tima_debug_log.o
-endif
 
 obj-$(CONFIG_SEC_BSP) += sec_misc.o sec_param.o
 

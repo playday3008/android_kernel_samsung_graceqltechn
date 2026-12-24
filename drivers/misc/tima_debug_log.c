@@ -41,7 +41,6 @@ typedef struct debug_log_header_s
 
 #define DRIVER_DESC   "A kernel module to read tima debug log"
 
-unsigned long *tima_log_addr = 0;
 unsigned long *tima_debug_log_addr = 0;
 #ifdef CONFIG_TIMA_RKP
 unsigned long *tima_debug_rkp_log_addr = 0;
@@ -50,18 +49,26 @@ unsigned long *tima_secure_rkp_log_addr = 0;
 
 ssize_t	tima_read(struct file *filep, char __user *buf, size_t size, loff_t *offset)
 {
+	unsigned long *tima_log_addr = tima_debug_log_addr;
+
 	/* First check is to get rid of integer overflow exploits */
 	if (size > DEBUG_LOG_SIZE || (*offset) + size > DEBUG_LOG_SIZE) {
 		printk(KERN_ERR"Extra read\n");
 		return -EINVAL;
 	}
-	if( !strcmp(filep->f_path.dentry->d_iname, "tima_debug_log"))
-		tima_log_addr = tima_debug_log_addr;
 #ifdef CONFIG_TIMA_RKP
-	else if( !strcmp(filep->f_path.dentry->d_iname, "tima_debug_rkp_log"))
+	if( !strcmp(filep->f_path.dentry->d_iname, "tima_debug_rkp_log")) {
+		if (*offset >= (TIMA_DEBUG_LOG_SIZE))
+			return 0;
+		size = min_t(size_t, size, (TIMA_DEBUG_LOG_SIZE) - *offset);
 		tima_log_addr = tima_debug_rkp_log_addr;
-	else
+	} else if( !strcmp(filep->f_path.dentry->d_iname, "tima_secure_rkp_log")) {
+		/* Page tables and credentials follow this log in memory. */
+		if (*offset >= TIMA_SEC_LOG_SIZE)
+			return 0;
+		size = min_t(size_t, size, TIMA_SEC_LOG_SIZE - *offset);
 		tima_log_addr = tima_secure_rkp_log_addr;
+	}
 #endif
 	if (copy_to_user(buf, (const char *)tima_log_addr + (*offset), size)) {
 		printk(KERN_ERR"Copy to user failed\n");

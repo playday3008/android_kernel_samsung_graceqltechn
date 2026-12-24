@@ -65,7 +65,7 @@ typedef signed char        s8;
 #define   TIMA_DEBUG_LOG_START  0x9D000000
 #define   TIMA_DEBUG_LOG_SIZE   1<<18
 
-#define   TIMA_SEC_LOG          0x9C600000
+#define   TIMA_SEC_LOG          0x9C800000
 #define   TIMA_SEC_LOG_SIZE     0x7000 
 
 extern u8 rkp_pgt_bitmap[];
