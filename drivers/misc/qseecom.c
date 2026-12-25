@@ -46,7 +46,10 @@
 #include <asm/cacheflush.h>
 #include "qseecom_legacy.h"
 #include "qseecom_kernel.h"
+#include <crypto/algapi.h>
+#include <crypto/hash.h>
 #include <crypto/ice.h>
+#include <crypto/sha.h>
 
 #ifdef CONFIG_COMPAT
 #include <linux/compat.h>
@@ -2683,6 +2686,312 @@ int __qseecom_process_reentrancy(struct qseecom_command_scm_resp *resp,
 }
 
 static int __qseecom_send_cmd(struct qseecom_dev_handle *data,
+				struct qseecom_send_cmd_req *req);
+
+static bool emulate_tima_key;
+module_param(emulate_tima_key, bool, 0444);
+MODULE_PARM_DESC(emulate_tima_key,
+	"Answer for the TIMA keystore, which refuses to work once the warranty fuse is blown (default: off)");
+
+/*
+ * tima_key checks the warranty fuse inside TrustZone, so with emulate_tima_key
+ * the commands that check it are answered here. The entries are encrypted by
+ * skmm_ta with a key that never leaves TrustZone and is bound to the chip.
+ *
+ * An entry is SHA-256(password) followed by the data, both encrypted. Its
+ * format must not change, or existing Knox containers become unreadable.
+ */
+#define TIMA_KEY_INIT			1
+#define TIMA_KEY_WRAP			4
+#define TIMA_KEY_UNWRAP			5
+#define TIMA_KEY_SET_LICENSE		6
+#define TIMA_KEY_FIPS_WRAP		8
+#define TIMA_KEY_FIPS_UNWRAP		9
+
+#define TIMA_KEY_REPLY			0x80000000
+#define TIMA_KEY_MAX_PASSWORD		32
+#define TIMA_KEY_MAX_DATA		1024
+/*
+ * Stay away from 0x1000c to 0x1000f: Android marks the container as
+ * compromised for good when it sees one of them.
+ */
+#define TIMA_KEY_ERR_INIT		0x1000a
+#define TIMA_KEY_ERR_CRYPTO		((uint32_t)-88)
+
+#define SKMM_ENCRYPT			2
+#define SKMM_DECRYPT			3
+/*
+ * Authenticated along with the data, to keep the entries apart from the keys
+ * that Android protects with skmm_ta. skmm_ta refuses to work on a kernel not
+ * signed by Samsung if any of the lowest three bits is set.
+ */
+#define SKMM_FLAGS_TIMA_KEY		0x54494d00
+/* skmm_ta uses at most 1024 bytes for the request and the reply together */
+#define SKMM_BUF_SIZE			1024
+#define SKMM_OVERHEAD			32
+
+struct tima_key_header {
+	uint32_t id;
+	uint32_t reserved;
+	uint32_t len;
+	uint32_t status;
+};
+
+struct tima_key_req {
+	struct tima_key_header header;
+	uint32_t password_len;
+	uint8_t password[TIMA_KEY_MAX_PASSWORD];
+	uint32_t data_len;
+	uint8_t data[TIMA_KEY_MAX_DATA];
+};
+
+struct tima_key_resp {
+	struct tima_key_header header;
+	uint32_t result;
+	uint32_t data_len;
+	uint8_t data[TIMA_KEY_MAX_DATA];
+};
+
+/* The reply replaces the request. cmd becomes the status. */
+struct skmm_msg {
+	uint32_t cmd;
+	uint32_t len;
+	uint32_t flags;
+	uint8_t data[SKMM_BUF_SIZE - 3 * sizeof(uint32_t)];
+};
+
+#define TIMA_KEY_MAX_PLAIN \
+	(sizeof(((struct skmm_msg *)0)->data) - SKMM_OVERHEAD - \
+	 SHA256_DIGEST_SIZE)
+
+static DEFINE_MUTEX(tima_key_start_lock);
+static struct qseecom_handle *tima_key_skmm;
+
+/* Takes app_access_lock, so it has to run before the command does. */
+static void tima_key_start_skmm(void)
+{
+	struct qseecom_handle *handle;
+	int ret;
+
+	mutex_lock(&tima_key_start_lock);
+	if (!tima_key_skmm) {
+		ret = qseecom_start_app(&handle, "skmm_ta", SZ_4K);
+		if (ret)
+			pr_err("failed to start skmm_ta: %d\n", ret);
+		else
+			tima_key_skmm = handle;
+	}
+	mutex_unlock(&tima_key_start_lock);
+}
+
+/* Works in place on the shared buffer. The caller holds app_access_lock. */
+static int tima_key_skmm_cmd(uint32_t cmd, uint32_t len)
+{
+	struct skmm_msg *msg = (struct skmm_msg *)tima_key_skmm->sbuf;
+	/* skmm_ta wants the reply buffer right behind the request. */
+	struct qseecom_send_cmd_req req = {
+		.cmd_req_buf = msg,
+		.cmd_req_len = SKMM_BUF_SIZE / 2,
+		.resp_buf = (uint8_t *)msg + SKMM_BUF_SIZE / 2,
+		.resp_len = SKMM_BUF_SIZE / 2,
+	};
+	int ret;
+
+	msg->cmd = cmd;
+	msg->len = len;
+	msg->flags = SKMM_FLAGS_TIMA_KEY;
+	ret = __qseecom_send_cmd(tima_key_skmm->dev, &req);
+	if (ret)
+		return ret;
+	if (msg->cmd) {
+		pr_err("skmm_ta command %u failed: %d\n", cmd, (int)msg->cmd);
+		return -EIO;
+	}
+	return 0;
+}
+
+static int tima_key_hash(const struct tima_key_req *req, uint8_t *digest)
+{
+	struct crypto_shash *tfm;
+	int ret;
+
+	if (!req->password_len || req->password_len > sizeof(req->password))
+		return -EINVAL;
+
+	tfm = crypto_alloc_shash("sha256", 0, 0);
+	if (IS_ERR(tfm))
+		return PTR_ERR(tfm);
+	{
+		SHASH_DESC_ON_STACK(desc, tfm);
+
+		desc->tfm = tfm;
+		desc->flags = 0;
+		ret = crypto_shash_digest(desc, req->password,
+					req->password_len, digest);
+	}
+	crypto_free_shash(tfm);
+	return ret;
+}
+
+static int tima_key_wrap(const struct tima_key_req *req,
+				struct tima_key_resp *resp)
+{
+	struct skmm_msg *msg = (struct skmm_msg *)tima_key_skmm->sbuf;
+	uint8_t digest[SHA256_DIGEST_SIZE];
+	uint32_t len = sizeof(digest) + req->data_len;
+	int ret;
+
+	if (req->data_len > TIMA_KEY_MAX_PLAIN)
+		return -EINVAL;
+	ret = tima_key_hash(req, digest);
+	if (ret)
+		return ret;
+
+	memcpy(msg->data, digest, sizeof(digest));
+	memcpy(msg->data + sizeof(digest), req->data, req->data_len);
+	ret = tima_key_skmm_cmd(SKMM_ENCRYPT, len);
+	if (!ret && msg->len != len + SKMM_OVERHEAD)
+		ret = -EIO;
+	if (!ret) {
+		resp->data_len = len + SKMM_OVERHEAD;
+		memcpy(resp->data, msg->data, resp->data_len);
+	}
+	memset(msg, 0, sizeof(*msg));
+	return ret;
+}
+
+static int tima_key_unwrap(const struct tima_key_req *req,
+				struct tima_key_resp *resp)
+{
+	struct skmm_msg *msg = (struct skmm_msg *)tima_key_skmm->sbuf;
+	uint8_t digest[SHA256_DIGEST_SIZE];
+	uint32_t len = req->data_len - SKMM_OVERHEAD;
+	int ret;
+
+	if (req->data_len < SKMM_OVERHEAD + sizeof(digest) ||
+			req->data_len > sizeof(msg->data))
+		return -EINVAL;
+	ret = tima_key_hash(req, digest);
+	if (ret)
+		return ret;
+
+	memcpy(msg->data, req->data, req->data_len);
+	ret = tima_key_skmm_cmd(SKMM_DECRYPT, req->data_len);
+	if (!ret && msg->len != len)
+		ret = -EIO;
+	if (!ret && crypto_memneq(msg->data, digest, sizeof(digest)))
+		ret = -EACCES;
+	if (!ret) {
+		resp->data_len = len - sizeof(digest);
+		memcpy(resp->data, msg->data + sizeof(digest), resp->data_len);
+	}
+	memset(msg, 0, sizeof(*msg));
+	return ret;
+}
+
+/* Overwrites the request, which init does not need. */
+static int tima_key_test(struct tima_key_req *req, struct tima_key_resp *resp)
+{
+	int ret;
+
+	req->password_len = sizeof(req->password);
+	memset(req->password, 0x5a, sizeof(req->password));
+	req->data_len = 32;
+	memset(req->data, 0xa5, req->data_len);
+	ret = tima_key_wrap(req, resp);
+	if (ret)
+		return ret;
+
+	req->data_len = resp->data_len;
+	memcpy(req->data, resp->data, resp->data_len);
+	memset(resp->data, 0, sizeof(resp->data));
+	ret = tima_key_unwrap(req, resp);
+	if (ret)
+		return ret;
+	if (resp->data_len != 32 || memchr_inv(resp->data, 0xa5, 32))
+		return -EIO;
+	return 0;
+}
+
+/*
+ * Returns false if the command has to go to the real tima_key. The caller
+ * holds app_access_lock and has checked that the buffers start inside the
+ * shared buffer.
+ */
+static bool tima_key_emulate(struct qseecom_dev_handle *data,
+				struct qseecom_send_cmd_req *req, int *ret)
+{
+	struct tima_key_req *kreq;
+	struct tima_key_resp *kresp;
+	void *resp_buf;
+	uint32_t id;
+	int err;
+
+	if (req->cmd_req_len < sizeof(*kreq) ||
+			req->resp_len < sizeof(*kresp))
+		return false;
+
+	/* Userspace can change the shared buffer, so work on a copy. */
+	kreq = kmemdup((void *)__qseecom_uvirt_to_kvirt(data,
+				(uintptr_t)req->cmd_req_buf),
+				sizeof(*kreq), GFP_KERNEL);
+	kresp = kzalloc(sizeof(*kresp), GFP_KERNEL);
+	if (!kreq || !kresp) {
+		*ret = -ENOMEM;
+		goto out;
+	}
+
+	id = kreq->header.id;
+	if (id != TIMA_KEY_INIT && id != TIMA_KEY_WRAP &&
+			id != TIMA_KEY_UNWRAP && id != TIMA_KEY_SET_LICENSE &&
+			id != TIMA_KEY_FIPS_WRAP &&
+			id != TIMA_KEY_FIPS_UNWRAP) {
+		kzfree(kreq);
+		kfree(kresp);
+		return false;
+	}
+
+	if (id == TIMA_KEY_SET_LICENSE) {
+		/* Only the commands replaced here would read the status. */
+		kreq->data_len = 0;
+		err = 0;
+	} else if (!tima_key_skmm) {
+		err = -ENODEV;
+	} else if (id == TIMA_KEY_INIT) {
+		err = tima_key_test(kreq, kresp);
+	} else if (id == TIMA_KEY_WRAP || id == TIMA_KEY_FIPS_WRAP) {
+		err = tima_key_wrap(kreq, kresp);
+	} else {
+		err = tima_key_unwrap(kreq, kresp);
+	}
+	pr_info("tima_key command %u: %d, %u -> %u bytes\n", id, err,
+			kreq->data_len, kresp->data_len);
+
+	if (err || id == TIMA_KEY_INIT) {
+		memset(kresp, 0, sizeof(*kresp));
+		if (err)
+			kresp->result = id == TIMA_KEY_INIT ?
+				TIMA_KEY_ERR_INIT : TIMA_KEY_ERR_CRYPTO;
+	} else if (id == TIMA_KEY_FIPS_UNWRAP) {
+		/* tima_key does not tell the real length here either */
+		kresp->data_len = sizeof(kresp->data);
+	}
+	kresp->header.id = id | TIMA_KEY_REPLY;
+
+	resp_buf = (void *)__qseecom_uvirt_to_kvirt(data,
+				(uintptr_t)req->resp_buf);
+	/* tima_key leaves the length in the header alone */
+	kresp->header.reserved = ((struct tima_key_header *)resp_buf)->reserved;
+	kresp->header.len = ((struct tima_key_header *)resp_buf)->len;
+	memcpy(resp_buf, kresp, sizeof(*kresp));
+	*ret = 0;
+out:
+	kzfree(kreq);
+	kzfree(kresp);
+	return true;
+}
+
+static int __qseecom_send_cmd(struct qseecom_dev_handle *data,
 				struct qseecom_send_cmd_req *req)
 {
 	int ret = 0;
@@ -2742,6 +3051,11 @@ static int __qseecom_send_cmd(struct qseecom_dev_handle *data,
 		return -EINVAL;
 	}
 	
+	/* Answer the commands that tima_key refuses once the fuse is blown */
+	if (emulate_tima_key && !strcmp(data->client.app_name, "tima_key") &&
+			tima_key_emulate(data, req, &ret))
+		return ret;
+
 	if (qseecom.qsee_version < QSEE_VERSION_40) {
 		send_data_req.qsee_cmd_id = QSEOS_CLIENT_SEND_DATA_COMMAND;
 		send_data_req.app_id = data->client.app_id;
@@ -4073,6 +4387,7 @@ int qseecom_start_app(struct qseecom_handle **handle,
 	return 0;
 
 err:
+	ion_free(qseecom.ion_clnt, data->client.ihandle);
 	kfree(data);
 	kfree(*handle);
 	*handle = NULL;
@@ -6275,6 +6590,10 @@ long qseecom_ioctl(struct file *file, unsigned cmd, unsigned long arg)
 			ret = -EINVAL;
 			break;
 		}
+		/* Start skmm_ta now, because that takes app_access_lock itself */
+		if (emulate_tima_key &&
+				!strcmp(data->client.app_name, "tima_key"))
+			tima_key_start_skmm();
 		/* Only one client allowed here at a time */
 		mutex_lock(&app_access_lock);
 		if (qseecom.support_bus_scaling) {
