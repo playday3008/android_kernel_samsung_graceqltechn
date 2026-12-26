@@ -1,7 +1,7 @@
 ###############################################################################
 # FILE: Makefile
 #
-# Top-level Makefile for VT Engine
+# First-level Makefile for VoIP Engine
 ###############################################################################
 
 include $(call all-subdir-makefiles)
